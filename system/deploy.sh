@@ -9,6 +9,9 @@ HOST=${1:-andre@100.123.180.33}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 (cd "$ROOT/ui" && npm run build --silent >/dev/null)
+# Phone link (Go, needs `brew install go`): hu-link runs on the phone, hu-tproxy on the Surface.
+(cd "$ROOT/system/phonelink/phone" && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o hu-link .)
+(cd "$ROOT/system/phonelink/surface" && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o hu-tproxy .)
 
 ssh "$HOST" mkdir -p /tmp/hu-deploy
 rsync -a --delete "$ROOT/daemon/" "$HOST:/tmp/hu-deploy/daemon/"
@@ -28,6 +31,12 @@ for unit in $D/system/systemd/*.service; do
 done
 sudo systemctl daemon-reload
 sudo systemctl enable --now ydotoold.service >/dev/null 2>&1
+
+# ---- phone link: internet + GPS from the phone over the Android Auto USB cable ----
+sudo install -D -m755 $D/system/phonelink/phone/hu-link /usr/local/lib/headunit/hu-link
+sudo install -D -m755 $D/system/phonelink/surface/hu-tproxy /usr/local/lib/headunit/hu-tproxy
+sudo systemctl enable hu-phonelink.service >/dev/null 2>&1
+sudo systemctl restart hu-phonelink.service
 
 # ---- touch: iptsd contact tuning (keeps fingers tracked mid-gesture) ----
 sudo install -D -m644 $D/system/touch/90-headunit.conf /etc/iptsd.d/90-headunit.conf

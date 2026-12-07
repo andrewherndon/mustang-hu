@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Phone link: the phone's internet connection and GPS over the Android Auto USB cable.
+
+Android Auto keeps the phone in USB accessory mode; with USB debugging on, the
+phone also offers adb on the same cable (USB id 18d1:2d01). Over adb this:
+
+  Internet  starts hu-link (a SOCKS5 proxy, /usr/local/lib/headunit/hu-link) on
+            the phone and forwards it to 127.0.0.1:1080. hu-tproxy relays the
+            Surface's and Waydroid's TCP + DNS through it (nftables redirect).
+            Only used when there is no other default route: Wi-Fi wins when present.
+  GPS       reads the phone's latest fix (`dumpsys location`, 1/s) and
+            - writes /run/headunit/location.json (hu-daemon -> shell),
+            - feeds Android (Waydroid) test location providers, like hu-gps.
+            The phone has a fresh fix whenever something on it requests location;
+            while Android Auto runs, Google Maps does (about 1/s).
+
+Runs as root (systemd: hu-phonelink.service); adb runs as the desktop user so it
+uses the key the phone has already authorised.
+"""
+import importlib.machinery
+import json
+import logging
+import os
+import re
+import subprocess
+import threading
+import time
+
+USER = "andre"
+LIB = "/usr/local/lib/headunit"
+PHONE_BIN = "/data/local/tmp/hu-link"
+SOCKS_PORT = 1080
+TPROXY_PORT, DNS_PORT = 12345, 15353   # (5353 is mDNS)
+LINK = "hu-phone"                  # dummy interface: gives apps a default route via the phone
+ROUTE_METRIC = 900                 # above Wi-Fi's, so Wi-Fi is preferred when present
+NFT_TABLE = "hu_phonelink"
+# Tailscale's resolver (100.100.100.100) cannot be redirected: Tailscale's firewall
+# drops replies from 100.64.0.0/10 that do not arrive on tailscale0. So Tailscale
+# keeps answering and forwards other names to the system's DNS servers, and that
+# query is redirected. Without Wi-Fi there would be no system DNS server, so
+# while the phone is the uplink NetworkManager is given public ones.
+NM_DNS_CONF = "/etc/NetworkManager/conf.d/90-hu-phonelink-dns.conf"
+LOCATION_FILE = "/run/headunit/location.json"
+WAYDROID_LXC = ["lxc-info", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "-sH"]
+
+# Destinations never sent through the phone: local, private, Tailscale (CGNAT), multicast.
+LOCAL_NETS = ("0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, "
+              "172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4")
+NFT_RULES = f"""
+table ip {NFT_TABLE} {{
+  chain output {{
+    type nat hook output priority -100; policy accept;
+    ip daddr != {{ 127.0.0.0/8, 100.100.100.100 }} udp dport 53 redirect to :{DNS_PORT}
+    ip daddr {{ {LOCAL_NETS} }} return
+    meta l4proto tcp redirect to :{TPROXY_PORT}
+  }}
+  chain prerouting {{
+    type nat hook prerouting priority -100; policy accept;
+    iifname "waydroid0" udp dport 53 redirect to :{DNS_PORT}
+    iifname "waydroid0" ip daddr {{ {LOCAL_NETS} }} return
+    iifname "waydroid0" meta l4proto tcp redirect to :{TPROXY_PORT}
+  }}
+}}
+"""
+
+logging.basicConfig(format="%(asctime)s %(message)s", datefmt="%H:%M:%S", level=logging.INFO)
+log = logging.getLogger("hu-phonelink")
+
+# hu-gps knows how to feed Waydroid's test location providers; reuse it.
+hu_gps = importlib.machinery.SourceFileLoader("hu_gps", "/usr/local/bin/hu-gps").load_module()
+# We are root already: call waydroid directly (hu-gps uses sudo, which logs every call).
+hu_gps.shell = lambda *args: run("waydroid", "shell", "--", *args)
+
+
+def run(*args, timeout=10, **kw):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", "timeout")
+
+
+# adb runs as the desktop user (no runuser/sudo: those log a PAM session per call).
+ADB_ENV = {**os.environ, "HOME": f"/home/{USER}", "USER": USER}
+AS_USER = {"user": USER, "group": USER, "extra_groups": [], "env": ADB_ENV}
+
+
+def adb(*args, timeout=10):
+    return run("adb", *args, timeout=timeout, **AS_USER)
+
+
+def adb_popen(*args):
+    return subprocess.Popen(["adb", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **AS_USER)
+
+
+# ---------------- network ----------------
+
+class Network:
+    def __init__(self):
+        self.tproxy = None
+        self.redirecting = False
+
+    def ensure_tproxy(self):
+        if self.tproxy is None or self.tproxy.poll() is not None:
+            self.tproxy = subprocess.Popen([f"{LIB}/hu-tproxy", "-socks", f"127.0.0.1:{SOCKS_PORT}",
+                                            "-listen", f"0.0.0.0:{TPROXY_PORT}", "-dns", f"127.0.0.1:{DNS_PORT},192.168.240.1:{DNS_PORT}"])
+
+    @staticmethod
+    def other_default_route():
+        out = run("ip", "-4", "route", "show", "default").stdout
+        return any(line and f"dev {LINK} " not in line + " " for line in out.splitlines())
+
+    def up(self):
+        """Phone link available: route + redirect when there is no other uplink."""
+        self.ensure_tproxy()
+        if run("ip", "link", "show", LINK).returncode != 0:
+            run("ip", "link", "add", LINK, "type", "dummy")
+            run("nmcli", "device", "set", LINK, "managed", "no")
+        run("ip", "link", "set", LINK, "up")
+        run("ip", "route", "replace", "default", "dev", LINK, "metric", str(ROUTE_METRIC))
+        want = not self.other_default_route()
+        if want != self.redirecting:
+            self.set_redirect(want)
+
+    def down(self):
+        if self.redirecting or os.path.exists(NM_DNS_CONF):
+            self.set_redirect(False)
+        if run("ip", "link", "show", LINK).returncode == 0:
+            run("ip", "link", "del", LINK)
+
+    def set_redirect(self, on):
+        run("nft", "delete", "table", "ip", NFT_TABLE)
+        if on:
+            r = run("nft", "-f", "-", input=NFT_RULES)
+            if r.returncode != 0:
+                log.error("nft: %s", r.stderr.strip())
+                return
+        set_nm_dns(on)
+        self.redirecting = on
+        log.info("internet via phone: %s", "ON (no other uplink)" if on else "off")
+
+
+def set_nm_dns(on):
+    have = os.path.exists(NM_DNS_CONF)
+    if on == have:
+        return
+    if on:
+        with open(NM_DNS_CONF, "w") as f:
+            f.write("# Written by hu-phonelink while the phone is the uplink.\n"
+                    "[global-dns-domain-*]\nservers=1.1.1.1,8.8.8.8\n")
+    else:
+        os.remove(NM_DNS_CONF)
+    run("nmcli", "general", "reload", "conf")
+    run("nmcli", "general", "reload", "dns-full")
+
+
+# ---------------- GPS ----------------
+
+LOC_RE = re.compile(r"last location=Location\[(\w+) (-?[\d.]+),(-?[\d.]+)([^\]]*)")
+
+
+def elapsed_seconds(s):
+    """'+1d4h28m11s109ms' -> seconds."""
+    units = {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0.001}
+    return sum(int(n) * units[u] for n, u in re.findall(r"(\d+)(ms|d|h|m|s)", s))
+
+
+def read_fix(serial):
+    """Freshest phone fix as a dict, or None."""
+    r = adb("-s", serial, "shell", "cat /proc/uptime; dumpsys location | grep 'last location='", timeout=5)
+    lines = r.stdout.splitlines()
+    if r.returncode != 0 or not lines:
+        return None
+    try:
+        uptime = float(lines[0].split()[0])
+    except (ValueError, IndexError):
+        return None
+    best = None
+    for m in LOC_RE.finditer(r.stdout):
+        provider, lat, lon, rest = m.group(1), float(m.group(2)), float(m.group(3)), m.group(4)
+        fields = dict(re.findall(r"(\w+)=([^\s\]]+)", rest))
+        if "et" not in fields:
+            continue
+        age = uptime - elapsed_seconds(fields["et"])
+        fix = {"lat": lat, "lon": lon, "provider": provider, "age": round(age, 1),
+               "accuracy": float(fields.get("hAcc", 0) or 0),
+               "speed": float(fields["vel"]) if "vel" in fields else None,      # m/s
+               "bearing": float(fields["bear"]) if "bear" in fields else None,
+               "altitude": float(fields["alt"]) if "alt" in fields else None}
+        # Prefer the newest fix; between equally fresh ones (within 1 s) prefer GPS.
+        if best is None or age < best["age"] - 1 or (age <= best["age"] + 1 and provider == "gps"):
+            best = fix
+    return best
+
+
+def write_location(fix):
+    os.makedirs(os.path.dirname(LOCATION_FILE), exist_ok=True)
+    tmp = LOCATION_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({**fix, "source": "phone", "time": time.time() - fix["age"]}, f)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, LOCATION_FILE)
+
+
+class Android:
+    """Feeds fixes to Waydroid's test providers while its container runs."""
+    def __init__(self):
+        self.ready = False
+
+    def push(self, fix):
+        if run(*WAYDROID_LXC, timeout=3).stdout.strip() != "RUNNING":
+            self.ready = False            # stopped or frozen: don't attach (it would hang)
+            return
+        if not self.ready:
+            hu_gps.setup()
+            self.ready = True
+        r = hu_gps.shell("sh", "-c", "; ".join(
+            f"cmd location providers set-test-provider-location {p} "
+            f"--location {fix['lat']:.6f},{fix['lon']:.6f} --accuracy {max(fix['accuracy'], 1):.0f}"
+            for p in hu_gps.PROVIDERS))
+        if "Exception" in r.stdout + r.stderr:
+            self.ready = False            # Android restarted: providers are gone, set up again
+
+
+def gps_loop(serial, stop):
+    android = Android()
+    last_et = None
+    while not stop.is_set():
+        started = time.monotonic()
+        fix = read_fix(serial)
+        if fix and fix["age"] < 30:
+            key = (fix["lat"], fix["lon"], round(time.time() - fix["age"]))
+            if key != last_et:            # only new fixes
+                last_et = key
+                write_location(fix)
+                try:
+                    android.push(fix)
+                except Exception:
+                    log.exception("feeding Android failed")
+        stop.wait(max(0.2, 1.0 - (time.monotonic() - started)))
+
+
+# ---------------- phone session ----------------
+
+class Phone:
+    def __init__(self, serial, net):
+        self.serial, self.net = serial, net
+        self.proxy = None
+        self.stop = threading.Event()
+
+    def start(self):
+        log.info("phone %s connected", self.serial)
+        local = f"{LIB}/hu-link"
+        want = run("sha256sum", local).stdout.split()[:1]
+        have = adb("-s", self.serial, "shell", f"sha256sum {PHONE_BIN} 2>/dev/null").stdout.split()[:1]
+        if want != have:
+            r = adb("-s", self.serial, "push", local, PHONE_BIN, timeout=60)
+            log.info("pushed hu-link to phone: %s", (r.stdout + r.stderr).strip().splitlines()[-1:])
+            adb("-s", self.serial, "shell", f"chmod 755 {PHONE_BIN}")
+        threading.Thread(target=gps_loop, args=(self.serial, self.stop), daemon=True).start()
+
+    def tick(self):
+        """Keep the proxy and port forward alive."""
+        if self.proxy is None or self.proxy.poll() is not None:
+            adb("-s", self.serial, "shell", "pkill -f hu-link")
+            self.proxy = adb_popen("-s", self.serial, "shell", PHONE_BIN)
+            adb("-s", self.serial, "forward", f"tcp:{SOCKS_PORT}", f"tcp:{SOCKS_PORT}")
+            log.info("phone proxy started")
+        self.net.up()
+
+    def close(self):
+        log.info("phone %s disconnected", self.serial)
+        self.stop.set()
+        if self.proxy and self.proxy.poll() is None:
+            self.proxy.terminate()
+        self.net.down()
+
+
+def adb_devices():
+    devices = {}
+    for line in adb("devices", timeout=5).stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2:
+            devices[parts[0]] = parts[1]
+    return devices
+
+
+def main():
+    net = Network()
+    net.down()                            # clean up after a crash
+    phone = None
+    warned = set()
+    while True:
+        try:
+            devices = adb_devices()
+            ready = [s for s, st in devices.items() if st == "device"]
+            for s, st in devices.items():
+                if st != "device" and (s, st) not in warned:
+                    log.info("phone %s is %s (allow USB debugging on the phone)", s, st)
+                    warned.add((s, st))
+            if phone and phone.serial not in ready:
+                phone.close()
+                phone = None
+            if phone is None and ready:
+                phone = Phone(ready[0], net)
+                phone.start()
+            if phone:
+                phone.tick()
+        except Exception:
+            log.exception("phone link loop")
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()

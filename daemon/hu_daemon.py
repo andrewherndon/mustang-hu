@@ -34,6 +34,9 @@ Protocol (JSON text frames on ws://localhost:8765)
                     "androidApps": [{pkg, title, icon}],          (installed in Waydroid)
                     "androidFront": pkg | null, "androidRecent": [pkg],   (for the dock)
                     "media": {source, package, app, title, artist, album, playing} | null,
+                    "location": {lat, lon, accuracy, speed, bearing, altitude, provider,
+                                 source, time} | null,   (phone GPS via hu-phonelink; null if
+                                                           none in the last LOCATION_MAX_AGE s)
                     "screen": {width, height}}
   shell -> daemon  {"type": "setLayout", "layout": "home" | <app id>}
                    Opening an app that is not running launches it first.
@@ -81,6 +84,8 @@ YDOTOOL_ENV = {**os.environ, "YDOTOOL_SOCKET": "/run/ydotool/socket"}
 BACKLIGHT = "backlight"            # /sys/class/backlight/<name>
 MIN_BRIGHTNESS = 0.03              # never let the screen go fully dark
 POLL_SECONDS = 1.0
+LOCATION_FILE = "/run/headunit/location.json"   # written by hu-phonelink (phone GPS)
+LOCATION_MAX_AGE = 120                          # seconds; older fixes are not reported
 
 # Android (Waydroid): installed apps come from the .desktop shortcuts Waydroid
 # writes for every app; their icons are served by hu-ui-server at /android-icons/.
@@ -187,6 +192,7 @@ class Daemon:
         except (OSError, ValueError):
             self.settings = dict(DEFAULT_SETTINGS)
         self.media = None                 # what Android is playing, if anything
+        self.location = None              # latest phone GPS fix, if recent
         # Split view: which app is on the right and which pane is the big one.
         self.split = {"active": False, "left": SPLIT_LEFT_PKG, "right": None, "big": "right"}
         self.split_lock = asyncio.Lock()  # one split change at a time (focus events are ignored meanwhile)
@@ -210,6 +216,7 @@ class Daemon:
             "androidRecent": self.android_recent,
             "settings": self.settings,
             "media": self.media,
+            "location": self.location,
             "split": self.split,
             "screen": SCREEN,
         }
@@ -456,10 +463,20 @@ class Daemon:
                        "backlight", BACKLIGHT, str(round(level * self.max_brightness)))
         await self.refresh_controls()
 
+    @staticmethod
+    def read_location():
+        try:
+            with open(LOCATION_FILE) as f:
+                loc = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return loc if time.time() - loc.get("time", 0) < LOCATION_MAX_AGE else None
+
     async def refresh_controls(self):
         volume, brightness = await self.read_volume(), self.read_brightness()
-        if volume != self.volume or brightness != self.brightness:
-            self.volume, self.brightness = volume, brightness
+        location = self.read_location()
+        if volume != self.volume or brightness != self.brightness or location != self.location:
+            self.volume, self.brightness, self.location = volume, brightness, location
             await self.broadcast()
 
     async def poll_controls(self):

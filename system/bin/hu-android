@@ -10,5 +10,10 @@ if ! waydroid status 2>/dev/null | grep -q "Session:[[:space:]]*RUNNING"; then
   done
 fi
 # No GPS in the Surface: give Android a location (re-created after every start).
-( sleep 15; hu-gps set > /tmp/hu-gps.log 2>&1 ) &
+# hu-phonelink feeds the phone's real GPS when a phone is connected; otherwise
+# fall back to the default position (skipped if a phone fix is under a minute old).
+( sleep 15
+  loc=/run/headunit/location.json
+  if [ -f "$loc" ] && [ $(( $(date +%s) - $(stat -c %Y "$loc") )) -lt 60 ]; then exit; fi
+  hu-gps set > /tmp/hu-gps.log 2>&1 ) &
 exec waydroid show-full-ui

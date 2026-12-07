@@ -14,6 +14,19 @@ Non-obvious findings: things that cost time to learn. One or two lines each; add
   `adb shell dumpsys dropbox --print system_app_native_crash` works while AA runs.
 - Only touches on the AA video window reach the phone (by design, fork commit `635a016`).
 
+## Phone link (internet + GPS over the AA cable, `hu-phonelink`)
+
+- USB tethering would drop AOA (AA); adb works alongside it, so internet goes over `adb forward` to a
+  SOCKS5 proxy run as the adb shell user (`hu-link`, static Go; Android has no resolv.conf: explicit DNS servers).
+- Redirected local connections keep their original source IP (Wi-Fi/Tailscale), not 127.0.0.1.
+- UDP DNS redirect: bind the forwarder to the exact redirect address (127.0.0.1, 192.168.240.1), not
+  0.0.0.0, or replies leave from another source and the client times out (5 s).
+- 100.100.100.100 (Tailscale DNS) can't be redirected: ts-input drops 100.64/10 sources not on tailscale0.
+  Let Tailscale forward and redirect its upstream query; NM global DNS (1.1.1.1) gives it one with no Wi-Fi.
+- GPS: `dumpsys location | grep 'last location='` (et = elapsed realtime, compare /proc/uptime). Fresh 1/s
+  while AA runs (phone Maps requests GPS).
+- Port 5353 is mDNS (taken).
+
 ## Touch (iptsd)
 
 - Two touchscreens exist (`spi 045E:0C80 Touchscreen` raw, `IPTSD Virtual Touchscreen`); only IPTSD emits
@@ -33,6 +46,11 @@ Non-obvious findings: things that cost time to learn. One or two lines each; add
 - Split view: `dumpsys activity service SystemUIService WMShell splitscreen moveToSideStage <task> 1`.
   Ratio can only be set by dragging the divider (`input swipe`); `am task resize` fights the split UI.
   Pane focus changes: logcat events `wm_set_resumed_activity` (only fires on a change).
+- Android Auto *inside* Waydroid (no phone) does not work: AA 18.1 (sideloaded from the phone; Play says
+  incompatible) + developer "Start head unit server" (TCP 5277) + OpenAuto `OPENAUTO_TCP_HOST` gets through
+  handshake and channel setup, then `CAR.VIDEO: No supported codec found` at every resolution/fps: AA ignores
+  software encoders and Waydroid only has `c2.android.avc.encoder`. Would need a hardware (V4L2/Iris) Codec2 HAL.
+  Never probe port 5277 by hand: the half-open session makes the server crash with "Already connected".
 - `ro.debuggable=1` was set for debugging; revert before the car install
   (backup `/var/lib/waydroid/waydroid_base.prop.bak-debug`, may be gone after the image switch).
 

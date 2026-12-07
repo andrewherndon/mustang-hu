@@ -14,6 +14,9 @@ Sway (compositor, scale 1, 2880x1920 panel, no bar/borders)
 ├── Waydroid (Android 13 VM)        one window at the same slot; Maps | media split inside it
 └── hu-daemon (Python, ws://localhost:8765)
       tracks AA/Android windows, places/hides them via swaymsg, talks to the shell
+
+hu-phonelink (root systemd service): over adb on the AA cable, the phone's internet (hu-link SOCKS5 on
+the phone + hu-tproxy/nftables, only when there is no Wi-Fi) and GPS (-> Waydroid, /run/headunit/location.json)
 ```
 
 **Read `docs/NOTES.md`** for hard-won, non-obvious findings. When something costs real time to figure out,

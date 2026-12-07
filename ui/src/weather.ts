@@ -2,13 +2,37 @@ import { useEffect, useState } from "react";
 
 /**
  * Current weather and a short rain outlook from Open-Meteo (free, no API key).
- * Fixed location for now; it will follow the car once a GPS is connected.
+ * Follows the car: the phone's GPS (via the daemon, setCarLocation) when known,
+ * else the last known position, else Atlanta. Refetches after moving > 10 km.
  * Refreshes every 15 minutes; the last result is cached so something shows
  * immediately at startup and when offline.
  */
 export const WEATHER_LOCATION = { lat: 33.78, lon: -84.4, name: "Atlanta" };
 const REFRESH_MS = 15 * 60_000;
 const KEY = "hu.weather";
+const LOC_KEY = "hu.weather.location";
+const MOVE_KM = 10;
+
+type LatLon = { lat: number; lon: number };
+let carLocation: LatLon = (() => {
+  try { return JSON.parse(localStorage.getItem(LOC_KEY) ?? "null") ?? WEATHER_LOCATION; } catch { return WEATHER_LOCATION; }
+})();
+const listeners = new Set<() => void>();
+
+function distanceKm(a: LatLon, b: LatLon) {
+  const r = Math.PI / 180;
+  const h = Math.sin(((b.lat - a.lat) * r) / 2) ** 2 +
+    Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(((b.lon - a.lon) * r) / 2) ** 2;
+  return 2 * 6371 * Math.asin(Math.sqrt(h));
+}
+
+/** Called with every daemon state; null (no fix) keeps the last position. */
+export function setCarLocation(loc: LatLon | null) {
+  if (!loc || distanceKm(carLocation, loc) < MOVE_KM) return;
+  carLocation = { lat: loc.lat, lon: loc.lon };
+  try { localStorage.setItem(LOC_KEY, JSON.stringify(carLocation)); } catch { /* not kept */ }
+  listeners.forEach((f) => f());
+}
 
 export interface Weather {
   temp: number;          // °F, rounded
@@ -35,7 +59,7 @@ const hourLabel = (iso: string) =>
   new Date(iso).toLocaleTimeString([], { hour: "numeric" }).replace(/\s/g, " ");
 
 async function fetchWeather(): Promise<Weather> {
-  const { lat, lon } = WEATHER_LOCATION;
+  const { lat, lon } = carLocation;
   const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
     `&current=temperature_2m,weather_code,is_day&hourly=precipitation_probability` +
     `&temperature_unit=fahrenheit&timezone=auto&forecast_hours=12`;
@@ -72,7 +96,8 @@ export function useWeather() {
         .catch(() => { /* offline: keep the cached reading */ });
     load();
     const t = window.setInterval(load, REFRESH_MS);
-    return () => { alive = false; window.clearInterval(t); };
+    listeners.add(load);
+    return () => { alive = false; window.clearInterval(t); listeners.delete(load); };
   }, []);
   return weather;
 }

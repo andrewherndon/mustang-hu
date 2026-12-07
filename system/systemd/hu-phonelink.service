@@ -1,0 +1,15 @@
+[Unit]
+Description=Head unit phone link: internet and GPS from the phone over USB (adb)
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/hu-phonelink
+Restart=always
+RestartSec=3
+# Remove the route and redirect if it stops, so the Surface is not left without internet.
+ExecStopPost=-/usr/bin/nft delete table ip hu_phonelink
+ExecStopPost=-/usr/bin/ip link del hu-phone
+ExecStopPost=-/bin/sh -c 'rm -f /etc/NetworkManager/conf.d/90-hu-phonelink-dns.conf && nmcli general reload conf && nmcli general reload dns-full'
+
+[Install]
+WantedBy=multi-user.target

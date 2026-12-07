@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyPress } from "./components/Keyboard";
+import { setCarLocation } from "./weather";
 
 /** Mirrors the daemon protocol (daemon/hu_daemon.py). Rects are physical pixels. */
 /** App ids come from the daemon's APPS registry ("aa", "stremio", "youtube", ...). */
@@ -12,6 +13,11 @@ export interface AndroidApp { pkg: string; title: string; icon: string }
 export interface Media {
   source: "android"; package: string; app: string;
   title: string; artist: string; album: string; playing: boolean;
+}
+export interface Location {
+  lat: number; lon: number; accuracy: number;
+  speed: number | null; bearing: number | null; altitude: number | null;
+  provider: string; source: "phone"; time: number;
 }
 export type MediaAction = "play-pause" | "next" | "previous";
 
@@ -39,6 +45,8 @@ export interface DaemonState {
   settings: { androidPreload: boolean; androidSplit: boolean };
   /** Android Auto-style split inside Android: Maps on the left, `right` app beside it. */
   split: { active: boolean; left: string; right: string | null; big: "left" | "right" };
+  /** Phone GPS (hu-phonelink), null when no recent fix. Speed m/s, bearing degrees. */
+  location?: Location | null;
   screen: { width: number; height: number };
 }
 
@@ -123,7 +131,10 @@ export function useDaemon() {
       socket.onopen = () => setOnline(true);
       socket.onmessage = (e) => {
         const msg = JSON.parse(e.data);
-        if (msg.type === "state") setState(msg as DaemonState);
+        if (msg.type === "state") {
+          setState(msg as DaemonState);
+          setCarLocation(msg.location ?? null);
+        }
       };
       socket.onclose = () => {
         setOnline(false);
